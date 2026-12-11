@@ -1,0 +1,45 @@
+# Секреты и локальные настройки
+.env
+.env.*
+!.env.example
+
+# Заявки, фотографии и локальная база
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# macOS
+.DS_Store
+
+# Локальные инструкции, планы и настройки ИИ
+/PLAN.md
+/SYSTEM_PROMPT.md
+/SOUL.md
+/AGENTS.md
+/CLAUDE.md
+/GEMINI.md
+/connect-graf.command
+/.hermes/
+/.codex/
+/.claude/
+/.gemini/
+/.cursor/
+/.cursorrules
+/.github/copilot-instructions.md
