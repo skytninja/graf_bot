@@ -37,10 +37,10 @@ RULES = (
     'Если у вас несколько заданий или вариантов, оформите их отдельно. '
     'Несколько фото и PDF одной работы отправлять можно.\n\n'
     '<b>Как заказать</b>\n1. Пришлите условие, вариант и читаемые фото или PDF.\n'
-    '2. Нажмите «ТЗ готово». Если заказ платный, сделайте перевод и пришлите чек и дождитесь подтверждения.\n'
+    '2. Нажмите «ТЗ готово».{payment}\n'
     '3. Получите PDF в этом чате. администратор обрабатывает заявки вручную: '
     'подготовка может занять до 1 часа после принятия полного ТЗ.\n\n'
-    '<b>Первый чертёж бесплатно.</b> В каждый заказ входят 3 правки в рамках исходного ТЗ. '
+    '<b>{price}</b> В каждый заказ входят 3 правки в рамках исходного ТЗ. '
     'Новый вариант или другая работа — отдельная заявка.'
 )
 
@@ -116,15 +116,21 @@ class Intake:
         return await self.one("SELECT id FROM orders WHERE chat=? AND status='draft'", (chat,))
 
     async def start(self, m: Message):
+        price = 'Первая работа бесплатно.' if self.mail else 'Сейчас все чертежи бесплатны.'
         await m.answer('<b>📐 Чертёжная</b>\nПодготовим PDF по вашему заданию по инженерной графике. '
-                       'Первая работа бесплатно.\n\n/draw — правила и заказ\n/orders — мои заявки\n'
+                       f'{price}\n\n/draw — правила и заказ\n/orders — мои заявки\n'
                        '/paysupport — помощь с оплатой', parse_mode='HTML', reply_markup=MENU)
 
     async def rules_command(self, m):
-        price = 'Следующие работы — <b>50 ₽</b> за чертёж.' if self.mail else 'Платные заказы пока недоступны.'
-        await m.answer(RULES + '\n' + price, parse_mode='HTML', reply_markup=buttons([('➕ Начать заявку', 'make')]))
+        rules = RULES.format(
+            price='Первый чертёж бесплатно, далее 50 ₽ за работу.' if self.mail else 'Сейчас все чертежи бесплатны.',
+            payment=' Для платного заказа сделайте перевод и пришлите чек.' if self.mail else '')
+        await m.answer(rules, parse_mode='HTML', reply_markup=buttons([('➕ Начать заявку', 'make')]))
 
     async def payment_help(self, m):
+        if not self.mail:
+            await m.answer('Сейчас все чертежи бесплатны. Оплата и чек не нужны.', reply_markup=MENU)
+            return
         support = os.getenv('SUPPORT_CONTACT', '').strip()
         await m.answer('По вопросам оплаты и возврата укажите номер заявки. ' +
                        (f'Поддержка: {support}' if support else 'Если платёж ожидает проверки, администратор получит уведомление.'))
@@ -296,13 +302,11 @@ class Intake:
                 await m.answer('ТЗ пока пустое. Пришлите текст, фотографию или PDF.', reply_markup=edit(order))
             else:
                 used = await self.one('SELECT 1 FROM free_claims WHERE chat=?', (m.chat.id,))
-                if not used:
-                    await self.db.execute('INSERT INTO free_claims VALUES (?)', (m.chat.id,))
+                if not self.mail or not used:
+                    await self.db.execute('INSERT OR IGNORE INTO free_claims VALUES (?)', (m.chat.id,))
                     await self.db.execute("UPDATE orders SET status='queued' WHERE id=?", (order,))
                     await self.db.commit()
                     await m.answer(f'✅ Ваш чертёж принят в работу. Заявка №{order} · бесплатно.', reply_markup=MENU)
-                elif not self.mail:
-                    await m.answer('Платные заявки ещё не включены. Черновик сохранён.', reply_markup=edit(order))
                 else:
                     await self.db.execute('INSERT INTO payments(order_id) VALUES (?)', (order,))
                     await self.db.execute("UPDATE orders SET status='unpaid' WHERE id=?", (order,))

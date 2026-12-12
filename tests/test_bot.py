@@ -48,6 +48,13 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await app.draft(12))['id'], 2)
             self.assertEqual((await app.one('SELECT status FROM orders WHERE id=1'))['status'], 'queued')
 
+            await app.receive(m)
+            await click('done:2')
+            self.assertEqual((await app.one('SELECT status FROM orders WHERE id=2'))['status'], 'queued')
+            self.assertFalse(await app.one('SELECT 1 FROM payments'))
+            await app.rules_command(m)
+            self.assertIn('все чертежи бесплатны', m.answer.call_args.args[0])
+
     async def test_admin_pdf_requires_link_or_number(self):
         async with aiosqlite.connect(':memory:') as db:
             db.row_factory = aiosqlite.Row
