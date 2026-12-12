@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import tempfile
 from contextlib import suppress
 from pathlib import Path
@@ -9,7 +10,7 @@ import aiosqlite
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (BufferedInputFile, CallbackQuery, CopyTextButton,
+from aiogram.types import (BufferedInputFile, CallbackQuery, CopyTextButton, ForceReply,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 from dotenv import load_dotenv
 from PIL.Image import DecompressionBombError as ImageError
@@ -32,6 +33,9 @@ CREATE TABLE IF NOT EXISTS orders (
     status TEXT NOT NULL DEFAULT 'draft', admin_message INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS active_draft ON orders(chat) WHERE status = 'draft';
+CREATE TABLE IF NOT EXISTS result_prompts (
+    message_id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id)
+);
 CREATE TABLE IF NOT EXISTS items (
     order_id INTEGER NOT NULL REFERENCES orders(id), message_id INTEGER NOT NULL,
     text TEXT NOT NULL, path TEXT, PRIMARY KEY(order_id, message_id)
@@ -48,6 +52,8 @@ class Intake:
         r.message.register(self.start, CommandStart(), F.chat.type == 'private')
         r.message.register(self.retry, Command('retry'), F.chat.type == 'private')
         r.callback_query.register(self.callback, F.data.regexp(r'^(make|(done|cancel|keep|discard):[0-9]+)$'),
+                                  F.message.chat.type == 'private')
+        r.callback_query.register(self.ask_result, F.data.regexp(r'^result:[0-9]+$'),
                                   F.message.chat.type == 'private')
         r.message.register(self.receive, F.chat.type == 'private')
 
@@ -105,19 +111,49 @@ class Intake:
                 await self.db.commit()
                 await m.answer(f'Ваш чертёж принят в работу. Заявка №{order}.', reply_markup=MENU)
 
+    async def ask_result(self, q: CallbackQuery):
+        if q.from_user.id != self.admin or q.message.chat.id != self.admin:
+            await q.answer('Только для администратора.', show_alert=True)
+            return
+        async with self.lock:
+            order = await self.one("SELECT id FROM orders WHERE id=? AND admin_message=? AND status='delivered'",
+                                   (int(q.data.split(':')[1]), q.message.message_id))
+            if not order:
+                await q.answer('Карточка недоступна.', show_alert=True)
+                return
+            await q.answer()
+            prompt = await q.message.answer(
+                f'Заявка №{order["id"]}: прикрепи готовый PDF ответом на это сообщение.',
+                reply_markup=ForceReply(force_reply=True, input_field_placeholder='Прикрепи готовый PDF'))
+            await self.db.execute('INSERT INTO result_prompts(message_id, order_id) VALUES (?,?)',
+                                  (prompt.message_id, order['id']))
+            await self.db.commit()
+
     async def receive(self, m: Message):
         async with self.lock:
-            if m.chat.id == self.admin and m.reply_to_message and m.document and (
+            if m.chat.id == self.admin and m.document and (
                     m.document.mime_type == 'application/pdf' or (m.document.file_name or '').lower().endswith('.pdf')):
-                order = await self.one("SELECT * FROM orders WHERE admin_message=? AND status='delivered'", (m.reply_to_message.message_id,))
-                if order:
-                    try:
-                        await self.bot.send_document(order['chat'], m.document.file_id, caption=f'Готовый чертёж по заявке №{order["id"]}')
-                    except TelegramAPIError:
-                        await m.answer('Не удалось отправить PDF пользователю.')
-                    else:
-                        await m.answer(f'Чертёж по заявке №{order["id"]} отправлен.')
+                explicit = re.fullmatch(r'№\s*([1-9][0-9]{0,17})', (m.caption or '').strip())
+                order = None
+                if m.reply_to_message:
+                    order = await self.one("SELECT * FROM orders WHERE status='delivered' AND (admin_message=? OR id=(SELECT order_id FROM result_prompts WHERE message_id=?))", (m.reply_to_message.message_id,)*2)
+                if explicit:
+                    number = int(explicit[1])
+                    if order and order['id'] != number:
+                        await m.answer('Номер в подписи не совпадает с заявкой в ответе. PDF не отправлен.')
+                        return
+                    if not order:
+                        order = await self.one("SELECT * FROM orders WHERE id=? AND status='delivered'", (number,))
+                if not order:
+                    await m.answer('PDF не отправлен: не удалось определить заявку. Нажми «Ответить» на карточке ТЗ и прикрепи PDF. Или загрузи файл с подписью «№1», заменив 1 на номер заявки.')
                     return
+                try:
+                    await self.bot.send_document(order['chat'], m.document.file_id, caption=f'Готовый чертёж по заявке №{order["id"]}')
+                except TelegramAPIError:
+                    await m.answer('Не удалось отправить PDF пользователю.')
+                else:
+                    await m.answer(f'Чертёж по заявке №{order["id"]} отправлен.')
+                return
             draft = await self.draft(m.chat.id)
             if not draft:
                 if not m.media_group_id:
@@ -167,7 +203,8 @@ class Intake:
 
     async def deliver(self, order, items):
         keys = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text=f'ТЗ №{order} · ответьте PDF', copy_text=CopyTextButton(text=ACTION))]])
+            InlineKeyboardButton(text=f'📎 Отправить готовый PDF · №{order}', callback_data=f'result:{order}')], [
+            InlineKeyboardButton(text='Скопировать команду для ИИ', copy_text=CopyTextButton(text=ACTION))]])
         text = short_packet(items)
         if text:
             return await self.bot.send_message(self.admin, text, reply_markup=keys)

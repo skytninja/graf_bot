@@ -47,3 +47,41 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             await click('discard:1')  # Old confirmation must not touch the new draft.
             self.assertEqual((await app.draft(12))['id'], 2)
             self.assertEqual((await app.one('SELECT status FROM orders WHERE id=1'))['status'], 'queued')
+
+    async def test_admin_pdf_requires_link_or_number(self):
+        async with aiosqlite.connect(':memory:') as db:
+            db.row_factory = aiosqlite.Row
+            await db.executescript(SCHEMA)
+            await db.execute("INSERT INTO orders (chat, status, admin_message) VALUES (17, 'delivered', 100)")
+            mock_bot = SimpleNamespace(send_document=AsyncMock())
+            app = Intake(mock_bot, 42, db, Path('.'), font_path())
+            m = SimpleNamespace(chat=SimpleNamespace(id=42), document=SimpleNamespace(
+                mime_type='application/pdf', file_id='pdf'), reply_to_message=None, caption=None, answer=AsyncMock())
+            await app.receive(m)
+            mock_bot.send_document.assert_not_awaited()
+            self.assertIn('не удалось определить заявку', m.answer.call_args.args[0])
+            m.caption = '№1'
+            await app.receive(m)
+            mock_bot.send_document.assert_awaited_once_with(17, 'pdf', caption='Готовый чертёж по заявке №1')
+            mock_bot.send_document.reset_mock()
+            m.caption = None
+            m.reply_to_message = SimpleNamespace(message_id=100)
+            await app.receive(m)
+            mock_bot.send_document.assert_awaited_once()
+
+    async def test_result_button_opens_reply_for_matching_card(self):
+        async with aiosqlite.connect(':memory:') as db:
+            db.row_factory = aiosqlite.Row
+            await db.executescript(SCHEMA)
+            await db.execute("INSERT INTO orders (chat, status, admin_message) VALUES (17, 'delivered', 100)")
+            bot = SimpleNamespace(send_document=AsyncMock())
+            app = Intake(bot, 42, db, Path('.'), font_path())
+            chat = SimpleNamespace(id=42)
+            card = SimpleNamespace(chat=chat, message_id=100, answer=AsyncMock(return_value=SimpleNamespace(message_id=101)))
+            q = SimpleNamespace(data='result:1', message=card, from_user=SimpleNamespace(id=42), answer=AsyncMock())
+            await app.ask_result(q)
+            self.assertTrue(card.answer.call_args.kwargs['reply_markup'].force_reply)
+            await app.receive(SimpleNamespace(chat=chat, caption=None, answer=AsyncMock(),
+                reply_to_message=SimpleNamespace(message_id=101),
+                document=SimpleNamespace(mime_type='application/pdf', file_id='pdf')))
+            bot.send_document.assert_awaited_once_with(17, 'pdf', caption='Готовый чертёж по заявке №1')
