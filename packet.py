@@ -1,4 +1,5 @@
 from io import BytesIO
+from shutil import copyfileobj
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -20,6 +21,19 @@ def short_packet(items):
     text = 'Построй чертёж по ТЗ ниже. Если данных не хватает, задай уточняющие вопросы.\n\n'
     text += '\n\n'.join(f'{i}. {item["text"]}' for i, item in enumerate(items, 1))
     return text if len(text.encode('utf-16-le')) // 2 <= 4096 else None
+
+
+def save_pdf(source, destination):
+    size = source.seek(0, 2)
+    source.seek(0)
+    if size > MAX_PHOTO or source.read(5) != b'%PDF-':
+        raise ValueError('Неверный формат PDF')
+    source.seek(max(0, size - 1024))
+    if b'%%EOF' not in source.read():
+        raise ValueError('Незавершённый PDF')
+    source.seek(0)
+    with destination.open('wb') as output:
+        copyfileobj(source, output)
 
 
 def normalize_image(source, destination):
@@ -57,13 +71,30 @@ def build_pdf(items, font):
 
 
 def packet_chunks(items, font):
+    # Preserve vector drawings and page sizes without parsing user documents.
+    pending = []
+    for item in items:
+        if item['path'] and Path(item['path']).suffix == '.pdf':
+            if item['text']:
+                pending.append({'text': 'К следующему PDF: ' + item['text'], 'path': None})
+            if pending:
+                yield from rendered_chunks(pending, font)
+                pending = []
+            yield Path(item['path']).read_bytes()
+        else:
+            pending.append(item)
+    if pending:
+        yield from rendered_chunks(pending, font)
+
+
+def rendered_chunks(items, font):
     # Split big orders at item boundaries, not in the middle of a photo or message.
     pdf = build_pdf(items, font)
     if len(pdf) <= MAX_PACKET:
         yield pdf
     elif len(items) > 1:
         mid = len(items) // 2
-        yield from packet_chunks(items[:mid], font)
-        yield from packet_chunks(items[mid:], font)
+        yield from rendered_chunks(items[:mid], font)
+        yield from rendered_chunks(items[mid:], font)
     else:
         raise ValueError('Один материал не помещается в PDF Telegram')

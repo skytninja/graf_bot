@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 from PIL.Image import DecompressionBombError as ImageError
 
 from illustration import illustrated_messages
-from packet import MAX_PHOTO, normalize_image, packet_chunks, short_packet
+from packet import MAX_PHOTO, normalize_image, save_pdf, packet_chunks, short_packet
 
 ROOT = Path(__file__).resolve().parent
 ACTION = 'Разбери приложенное ТЗ. Если данных достаточно, построй векторный чертёж и отправь PDF. Иначе задай уточняющие вопросы.'
@@ -35,8 +35,8 @@ RULES = (
     'Файл можно распечатать для перерисовки.\n\n'
     '<b>Главное правило: одна заявка — одна работа.</b> '
     'Если у вас несколько заданий или вариантов, оформите их отдельно. '
-    'Несколько фото одной работы отправлять можно.\n\n'
-    '<b>Как заказать</b>\n1. Пришлите условие, вариант и читаемые фото.\n'
+    'Несколько фото и PDF одной работы отправлять можно.\n\n'
+    '<b>Как заказать</b>\n1. Пришлите условие, вариант и читаемые фото или PDF.\n'
     '2. Нажмите «ТЗ готово». Если заказ платный, сделайте перевод и пришлите чек и дождитесь подтверждения.\n'
     '3. Получите PDF в этом чате. администратор обрабатывает заявки вручную: '
     'подготовка может занять до 1 часа после принятия полного ТЗ.\n\n'
@@ -270,7 +270,7 @@ class Intake:
                     await self.db.execute('INSERT INTO orders(chat) VALUES (?)', (m.chat.id,))
                     await self.db.commit()
                     draft = await self.draft(m.chat.id)
-                await m.answer('Пришлите тексты и фото, можно альбомами. Мелкие размеры лучше прислать крупным планом или как файл JPEG/PNG. '
+                await m.answer('Пришлите текст, фото или PDF до 20 МБ, можно альбомами. Мелкие размеры лучше прислать крупным планом или как файл JPEG/PNG. '
                                'Укажите вариант, а если известно — формат, масштаб и нужные виды. Материалы получит администратор для обработки. '
                                'Не присылайте личные данные. После отправки всех вложений нажмите «ТЗ готово».', reply_markup=edit(draft["id"]))
                 return
@@ -293,7 +293,7 @@ class Intake:
                         Path(item['path']).unlink(missing_ok=True)
                 await m.answer('Черновик удалён.', reply_markup=MENU)
             elif not await self.one('SELECT 1 FROM items WHERE order_id=? LIMIT 1', (order,)):
-                await m.answer('ТЗ пока пустое. Пришлите текст или фотографию.', reply_markup=edit(order))
+                await m.answer('ТЗ пока пустое. Пришлите текст, фотографию или PDF.', reply_markup=edit(order))
             else:
                 used = await self.one('SELECT 1 FROM free_claims WHERE chat=?', (m.chat.id,))
                 if not used:
@@ -368,28 +368,30 @@ class Intake:
             text = m.text or m.caption or ''
             usage = await self.one('SELECT COUNT(*) AS n, COUNT(path) AS photos FROM items WHERE order_id=?', (order,))
             if usage['n'] >= 60 or (usage['photos'] >= 12 and (m.photo or m.document)):
-                await m.answer('Лимит одной заявки: 60 сообщений, из них до 12 изображений. Завершите ТЗ или начните заново.')
+                await m.answer('Лимит одной заявки: 60 сообщений, из них до 12 изображений и PDF суммарно. Завершите ТЗ или начните заново.')
                 return
             path = None
             attachment = m.photo[-1] if m.photo else m.document
             if attachment:
-                if m.document and not (m.document.file_name or '').lower().endswith(('.png', '.jpeg', '.jpg')):
-                    await m.answer('Принимаю текст, фото и изображения JPEG/PNG. Этот файл не добавлен.')
+                pdf = m.document and (m.document.mime_type == 'application/pdf' or
+                                      (m.document.file_name or '').lower().endswith('.pdf'))
+                if m.document and not pdf and not (m.document.file_name or '').lower().endswith(('.png', '.jpeg', '.jpg')):
+                    await m.answer('Принимаю текст, фото, JPEG, PNG и PDF. Этот файл не добавлен.')
                     return
                 if (attachment.file_size or 0) > MAX_PHOTO:
                     await m.answer('Файл больше 20 МБ и не добавлен. Уменьшите его и пришлите снова.')
                     return
-                path = self.storage / f'{order}-{m.message_id}.png'
+                path = self.storage / (f'{order}-{m.message_id}' + ('.pdf' if pdf else '.png'))
                 try:
                     with tempfile.TemporaryFile() as raw:
                         await self.bot.download(attachment, destination=raw)
-                        await asyncio.to_thread(normalize_image, raw, path)
+                        await asyncio.to_thread(save_pdf if pdf else normalize_image, raw, path)
                 except (TelegramAPIError, OSError, ValueError, TimeoutError, ImageError):
                     path.unlink(missing_ok=True)
-                    await m.answer('Не удалось добавить изображение. Пришлите его ещё раз как JPEG или PNG.')
+                    await m.answer('Не удалось добавить файл. Пришлите корректный PDF, JPEG или PNG.')
                     return
             elif not m.text:
-                await m.answer('Принимаю только текст и фотографии. Это сообщение не добавлено.')
+                await m.answer('Принимаю текст, фотографии и PDF. Это сообщение не добавлено.')
                 return
             await self.db.execute('INSERT INTO items VALUES (?,?,?,?)', (order, m.message_id, text, str(path) if path else None))
             await self.db.commit()
