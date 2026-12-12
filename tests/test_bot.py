@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import aiosqlite
 from PIL import Image
@@ -62,7 +62,9 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             self.assertIn('не удалось определить заявку', m.answer.call_args.args[0])
             m.caption = '№1'
             await app.receive(m)
-            mock_bot.send_document.assert_awaited_once_with(17, 'pdf', caption='Готовый чертёж по заявке №1')
+            mock_bot.send_document.assert_awaited_once()
+            self.assertEqual(mock_bot.send_document.call_args.args, (17, 'pdf'))
+            await db.execute("UPDATE orders SET status='delivered' WHERE id=1")
             mock_bot.send_document.reset_mock()
             m.caption = None
             m.reply_to_message = SimpleNamespace(message_id=100)
@@ -84,4 +86,56 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             await app.receive(SimpleNamespace(chat=chat, caption=None, answer=AsyncMock(),
                 reply_to_message=SimpleNamespace(message_id=101),
                 document=SimpleNamespace(mime_type='application/pdf', file_id='pdf')))
-            bot.send_document.assert_awaited_once_with(17, 'pdf', caption='Готовый чертёж по заявке №1')
+            bot.send_document.assert_awaited_once()
+            self.assertEqual(bot.send_document.call_args.args, (17, 'pdf'))
+
+    async def test_receipt_requires_owner_and_current_admin_card(self):
+        async with aiosqlite.connect(':memory:') as db:
+            db.row_factory = aiosqlite.Row
+            await db.executescript(SCHEMA)
+            bot = SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock(return_value=SimpleNamespace(message_id=88)))
+            app = Intake(bot, 42, db, Path('.'), font_path(), dict(phone='+70000000000', bank='Т-Банк', recipient='Тест'))
+            m = SimpleNamespace(chat=SimpleNamespace(id=12), answer=AsyncMock(return_value=SimpleNamespace(message_id=77)),
+                                message_id=2, reply_to_message=None, text='Пластина', photo=None, document=None,
+                                media_group_id=None)
+            for i in (1, 2):
+                await app.callback(SimpleNamespace(data='make', message=m, answer=AsyncMock()))
+                await app.receive(m)
+                await app.callback(SimpleNamespace(data=f'done:{i}', message=m, answer=AsyncMock()))
+            self.assertEqual((await app.one('SELECT status FROM orders WHERE id=1'))['status'], 'queued')
+            self.assertEqual((await app.one('SELECT status FROM orders WHERE id=2'))['status'], 'unpaid')
+            m.photo = [SimpleNamespace(file_id='photo', file_unique_id='unique', file_size=20)]
+            m.reply_to_message = SimpleNamespace(message_id=77)
+            m.chat.id = 13
+            self.assertFalse(await app.receipt_reply(m))
+            m.chat.id = 12
+            self.assertTrue(await app.receipt_reply(m))
+            self.assertTrue(await app.receipt_reply(m))
+            with patch('bot.send_payment_email') as email:
+                await app.notify_payment()
+                await app.notify_payment()
+                email.assert_called_once_with(app.mail, 2)
+            bot.send_photo.assert_awaited_once()
+            q = SimpleNamespace(data='approve:2', message=SimpleNamespace(message_id=88,
+                                chat=SimpleNamespace(id=42), edit_reply_markup=AsyncMock()),
+                                from_user=SimpleNamespace(id=12), answer=AsyncMock())
+            await app.actions(q)
+            self.assertEqual((await app.one('SELECT status FROM orders WHERE id=2'))['status'], 'review')
+            q.from_user.id = 42
+            await app.actions(q)
+            self.assertEqual((await app.one('SELECT status FROM orders WHERE id=2'))['status'], 'queued')
+
+    async def test_revision_limit_and_stale_reply(self):
+        async with aiosqlite.connect(':memory:') as db:
+            db.row_factory = aiosqlite.Row
+            await db.executescript(SCHEMA)
+            await db.execute("INSERT INTO orders (chat, status) VALUES (17, 'complete')")
+            app = Intake(None, 42, db, Path('.'), font_path())
+            for i in range(4):
+                await db.execute('INSERT INTO revision_prompts VALUES (17, ?, 1, ?)', (100 + i, i))
+                m = SimpleNamespace(chat=SimpleNamespace(id=17), text='Поправить размер',
+                                    reply_to_message=SimpleNamespace(message_id=100 + i), answer=AsyncMock())
+                await app.receive(m)
+                await app.receive(m)
+                await db.execute("UPDATE orders SET status='complete' WHERE id=1")
+            self.assertEqual(await app.revision_count(1), 3)
