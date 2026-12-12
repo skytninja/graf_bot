@@ -336,12 +336,14 @@ class Intake:
         async with self.lock:
             if m.chat.id == self.admin and m.document and (
                     m.document.mime_type == 'application/pdf' or (m.document.file_name or '').lower().endswith('.pdf')):
-                explicit = re.fullmatch(r'№\s*([1-9][0-9]{0,17})', (m.caption or '').strip())
+                note = (m.caption or '').strip()
+                explicit = re.match(r'№\s*([1-9][0-9]{0,17})(?:\s+|$)', note)
                 order = None
                 if m.reply_to_message:
                     order = await self.one("SELECT * FROM orders WHERE status='delivered' AND (admin_message=? OR id=(SELECT order_id FROM result_prompts WHERE message_id=?))", (m.reply_to_message.message_id,)*2)
                 if explicit:
                     number = int(explicit[1])
+                    note = note[explicit.end():]
                     if order and order['id'] != number:
                         await m.answer('Номер в подписи не совпадает с заявкой в ответе. PDF не отправлен.')
                         return
@@ -350,14 +352,25 @@ class Intake:
                 if not order:
                     await m.answer('PDF не отправлен: не удалось определить заявку. Нажми «Ответить» на карточке ТЗ и прикрепи PDF. Или загрузи файл с подписью «№1», заменив 1 на номер заявки.')
                     return
+                title = f'📐 Готовый чертёж по заявке №{order["id"]}'
+                caption = f'{title}\n\n{note}' if note else title
+                if len(caption.encode('utf-16-le')) > 2048:
+                    caption = note
+                separate = len(caption.encode('utf-16-le')) > 2048
                 try:
-                    await self.bot.send_document(order['chat'], m.document.file_id, caption=f'📐 Готовый чертёж по заявке №{order["id"]}',
+                    await self.bot.send_document(order['chat'], m.document.file_id, caption=title if separate else caption,
                         reply_markup=buttons([('✏️ Запросить правку', f'rev:{order["id"]}')]) if await self.revision_count(order['id']) < 3 else None)
                 except TelegramAPIError:
                     await m.answer('Не удалось отправить PDF пользователю.')
                 else:
                     await self.db.execute("UPDATE orders SET status='complete' WHERE id=?", (order['id'],))
                     await self.db.commit()
+                    if separate:
+                        try:
+                            await self.bot.send_message(order['chat'], note)
+                        except TelegramAPIError:
+                            await m.answer(f'PDF по заявке №{order["id"]} отправлен, но текст доставить не удалось.')
+                            return
                     await m.answer(f'Чертёж по заявке №{order["id"]} отправлен.')
                 return
             if await self.receipt_reply(m) or await self.revision_reply(m):

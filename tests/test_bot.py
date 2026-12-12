@@ -67,16 +67,22 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             await app.receive(m)
             mock_bot.send_document.assert_not_awaited()
             self.assertIn('не удалось определить заявку', m.answer.call_args.args[0])
-            m.caption = '№1'
+            m.caption = '№1 Печатать на А3'
             await app.receive(m)
             mock_bot.send_document.assert_awaited_once()
             self.assertEqual(mock_bot.send_document.call_args.args, (17, 'pdf'))
+            self.assertEqual(mock_bot.send_document.call_args.kwargs['caption'],
+                             '📐 Готовый чертёж по заявке №1\n\nПечатать на А3')
             await db.execute("UPDATE orders SET status='delivered' WHERE id=1")
             mock_bot.send_document.reset_mock()
-            m.caption = None
+            m.caption = '№2 Не тот заказ'
             m.reply_to_message = SimpleNamespace(message_id=100)
             await app.receive(m)
+            mock_bot.send_document.assert_not_awaited()
+            m.caption = 'Исправлено ✅\nМасштаб 1:2'
+            await app.receive(m)
             mock_bot.send_document.assert_awaited_once()
+            self.assertTrue(mock_bot.send_document.call_args.kwargs['caption'].endswith(m.caption))
 
     async def test_result_button_opens_reply_for_matching_card(self):
         async with aiosqlite.connect(':memory:') as db:
