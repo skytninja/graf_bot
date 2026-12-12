@@ -92,6 +92,7 @@ class Intake:
         self.router = Router()
         r = self.router
         r.message.register(self.start, CommandStart(), F.chat.type == 'private')
+        r.message.register(self.show_revisions, Command('revisions'), F.chat.type == 'private')
         r.message.register(self.retry, Command('retry'), F.chat.type == 'private')
         r.callback_query.register(self.callback, F.data.regexp(r'^(make|(done|cancel|keep|discard):[0-9]+)$'),
                                   F.message.chat.type == 'private')
@@ -262,7 +263,7 @@ class Intake:
             await self.db.execute("UPDATE orders SET status='queued', admin_message=NULL WHERE id=?", (order,))
             await self.db.execute('DELETE FROM result_prompts WHERE order_id=?', (order,))
             await self.db.commit()
-            await m.answer(f'✅ Правка {count + 1} из 3 по заявке №{order} принята.')
+            await m.answer(f'✅ Правка {count + 1} из 3 по заявке №{order} сохранена и поставлена в очередь.')
         return True
 
     async def callback(self, q: CallbackQuery):
@@ -414,6 +415,29 @@ class Intake:
             await self.db.commit()
         await m.answer('Поставлено в очередь.' if cursor.rowcount else 'Не найдена заявка с ошибкой отправки.')
 
+    async def show_revisions(self, m):
+        if m.chat.id != self.admin:
+            return
+        args = m.text.split()
+        if len(args) != 2 or not re.fullmatch(r'[0-9]{1,18}', args[1]):
+            await m.answer('Формат: /revisions 5')
+            return
+        order = int(args[1])
+        rows = await self.all('SELECT number, text FROM revisions WHERE order_id=? ORDER BY number', (order,))
+        if not rows:
+            await m.answer(f'Нет сохранённых правок по заявке №{order}.')
+        for row in rows:
+            await self.send_revision(order, row)
+
+    async def send_revision(self, order, row):
+        title = f'✏️ Правка {row["number"]} из 3 · заявка №{order}'
+        text = title + '\n\n' + row['text']
+        keys = buttons([(f'📎 Отправить исправленный PDF · №{order}', f'result:{order}')])
+        if len(text.encode('utf-16-le')) <= 8192:
+            return await self.bot.send_message(self.admin, text, reply_markup=keys)
+        file = BufferedInputFile(text.encode(), filename=f'revision-{order}-{row["number"]}.txt')
+        return await self.bot.send_document(self.admin, file, caption=title, reply_markup=keys)
+
     async def deliver(self, order, items):
         keys = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text=f'📎 Отправить готовый PDF · №{order}', callback_data=f'result:{order}')], [
@@ -465,16 +489,19 @@ class Intake:
                 row = await self.one("SELECT id FROM orders WHERE status='queued' ORDER BY id LIMIT 1")
                 if row:
                     order = row['id']
-                    items = await self.all('SELECT * FROM items WHERE order_id=? ORDER BY message_id', (order,))
-                    revisions = await self.all('SELECT number, text FROM revisions WHERE order_id=? ORDER BY number', (order,))
-                    items += [{'path': None, 'text': f'Правка {r["number"]} к заявке №{order}: {r["text"]}'} for r in revisions]
+                    revision = await self.one('SELECT number, text FROM revisions WHERE order_id=? ORDER BY number DESC LIMIT 1', (order,))
+                    if not revision:
+                        items = await self.all('SELECT * FROM items WHERE order_id=? ORDER BY message_id', (order,))
                     await self.db.execute("UPDATE orders SET status='sending' WHERE id=?", (order,))
                     await self.db.commit()
             if not row:
                 await asyncio.sleep(1)
                 continue
             try:
-                message = await self.deliver(order, items)
+                if revision:
+                    message = await self.send_revision(order, revision)
+                else:
+                    message = await self.deliver(order, items)
             except Exception as e:
                 logging.error('Delivery of order %s failed: %s', order, type(e).__name__)
                 async with self.lock:
