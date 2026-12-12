@@ -18,6 +18,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, CopyTextButton, For
 from dotenv import load_dotenv
 from PIL.Image import DecompressionBombError as ImageError
 
+from illustration import illustrated_messages
 from packet import MAX_PHOTO, normalize_image, packet_chunks, short_packet
 
 ROOT = Path(__file__).resolve().parent
@@ -37,7 +38,7 @@ RULES = (
     'Несколько фото одной работы отправлять можно.\n\n'
     '<b>Как заказать</b>\n1. Пришлите условие, вариант и читаемые фото.\n'
     '2. Нажмите «ТЗ готово». Если заказ платный, сделайте перевод и пришлите чек и дождитесь подтверждения.\n'
-    '3. Получите PDF в этом чате. Оператор обрабатывает заявки вручную: '
+    '3. Получите PDF в этом чате. администратор обрабатывает заявки вручную: '
     'подготовка может занять до 1 часа после принятия полного ТЗ.\n\n'
     '<b>Первый чертёж бесплатно.</b> В каждый заказ входят 3 правки в рамках исходного ТЗ. '
     'Новый вариант или другая работа — отдельная заявка.'
@@ -126,12 +127,12 @@ class Intake:
     async def payment_help(self, m):
         support = os.getenv('SUPPORT_CONTACT', '').strip()
         await m.answer('По вопросам оплаты и возврата укажите номер заявки. ' +
-                       (f'Поддержка: {support}' if support else 'Если платёж ожидает проверки, оператор получит уведомление.'))
+                       (f'Поддержка: {support}' if support else 'Если платёж ожидает проверки, администратор получит уведомление.'))
 
     async def orders(self, m):
         rows = await self.all('SELECT id, status FROM orders WHERE chat=? ORDER BY id DESC LIMIT 10', (m.chat.id,))
         labels = dict(draft='Черновик', unpaid='Ожидает оплаты', review='Платёж на проверке',
-                      queued='Принята', sending='Принята', failed='Принята, оператор проверяет доставку',
+                      queued='Принята', sending='Принята', failed='Принята, администратор проверяет доставку',
                       delivered='В работе', complete='PDF отправлен')
         if not rows:
             await m.answer('Заявок пока нет.', reply_markup=MENU)
@@ -205,7 +206,7 @@ class Intake:
             f'{self.mail["bank"]} · {self.mail["recipient"]}\n\n'
             'Проверьте банк и имя получателя. Ответом на это сообщение прикрепите '
             'чек: фото или PDF. Не присылайте данные карты или коды. '
-            'Оператор проверит поступление и подтвердит заказ.', parse_mode='HTML',
+            'администратор проверит поступление и подтвердит заказ.', parse_mode='HTML',
             reply_markup=ForceReply(force_reply=True, input_field_placeholder='Прикрепите чек'))
         await self.db.execute('INSERT INTO receipt_prompts VALUES (?,?,?)', (m.chat.id, prompt.message_id, order))
         await self.db.commit()
@@ -231,7 +232,7 @@ class Intake:
                               (file.file_id, kind, file.file_unique_id, row['order_id']))
         await self.db.execute("UPDATE orders SET status='review' WHERE id=?", (row['order_id'],))
         await self.db.commit()
-        await m.answer(f'🧾 Чек по заявке №{row["order_id"]} получен. Оплату проверит оператор.')
+        await m.answer(f'🧾 Чек по заявке №{row["order_id"]} получен. Оплату проверит администратор.')
         return True
 
     async def revision_count(self, order):
@@ -270,7 +271,7 @@ class Intake:
                     await self.db.commit()
                     draft = await self.draft(m.chat.id)
                 await m.answer('Пришлите тексты и фото, можно альбомами. Мелкие размеры лучше прислать крупным планом или как файл JPEG/PNG. '
-                               'Укажите вариант, а если известно — формат, масштаб и нужные виды. Материалы получит оператор для обработки в нейросети. '
+                               'Укажите вариант, а если известно — формат, масштаб и нужные виды. Материалы получит администратор для обработки. '
                                'Не присылайте личные данные. После отправки всех вложений нажмите «ТЗ готово».', reply_markup=edit(draft["id"]))
                 return
             if draft is None or str(draft['id']) != target:
@@ -531,6 +532,7 @@ async def main():
     storage = ROOT / 'data' / 'images'
     storage.mkdir(mode=0o700, parents=True, exist_ok=True)
     async with Bot(token) as bot, aiosqlite.connect(storage.parent / 'orders.db') as db:
+        bot.session.middleware(illustrated_messages)
         db.row_factory = aiosqlite.Row
         await db.execute('PRAGMA foreign_keys=ON')
         await db.execute('PRAGMA journal_mode=WAL')

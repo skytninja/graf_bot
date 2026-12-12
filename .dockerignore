@@ -3,3 +3,7 @@
 !requirements.txt
 !bot.py
 !packet.py
+
+!illustration.py
+!cards/
+!cards/*.jpg
